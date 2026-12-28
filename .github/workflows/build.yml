@@ -1,34 +1,70 @@
 name: Build and Release exe
 
 on:
+  workflow_dispatch:
+  push:
+    branches: [main]
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    name: Build and test Windows x64
     runs-on: windows-latest
-
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    timeout-minutes: 20
 
     steps:
-    - name: Checkout Code
-      uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v4
-      with:
-        dotnet-version: '8.0.x'
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
 
-    - name: Restore Dependencies
-      run: dotnet restore
+      - name: Publish single-file EXE
+        run: >-
+          dotnet publish HardwareDiagnosticsTool.csproj
+          --configuration Release --runtime win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:PublishReadyToRun=true
+          --output ./publish
 
-    - name: Build Single File EXE
-      run: dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true -p:PublishReadyToRun=true -p:SelfContained=true -o ./publish
+      - name: Run offline self-tests on the published EXE
+        shell: pwsh
+        run: |
+          & .\publish\HardwareDiagnosticsTool.exe --self-test
+          exit $LASTEXITCODE
 
-    - name: Upload EXE to Release
-      uses: softprops/action-gh-release@v2
-      with:
-        files: ./publish/HardwareDiagnosticsTool.exe
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload tested EXE to Actions
+        uses: actions/upload-artifact@v7
+        with:
+          name: HardwareDiagnosticsTool-win-x64
+          path: publish/HardwareDiagnosticsTool.exe
+          if-no-files-found: error
+
+  release:
+    name: Attach tested EXE to published release
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the tested EXE
+        uses: actions/download-artifact@v8
+        with:
+          name: HardwareDiagnosticsTool-win-x64
+          path: publish
+
+      - name: Upload EXE to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" ./publish/HardwareDiagnosticsTool.exe --repo "$GITHUB_REPOSITORY" --clobber
