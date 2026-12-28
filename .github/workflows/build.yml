@@ -2,6 +2,11 @@ name: Build and Release exe
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. v2.0.0 or 2.0.0)'
+        required: true
+        type: string
   push:
     branches: [main]
   release:
@@ -15,8 +20,24 @@ jobs:
     name: Build and test Windows x64
     runs-on: windows-latest
     timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
 
     steps:
+      - name: Validate release version
+        if: github.event_name == 'workflow_dispatch'
+        id: version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ${#VERSION} -gt 64 || ! "$VERSION" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Enter a version such as v2.0.0 or 2.0.0."
+            exit 1
+          fi
+          echo "tag=v${VERSION#v}" >> "$GITHUB_OUTPUT"
+
       - name: Check out source
         uses: actions/checkout@v6
         with:
@@ -48,8 +69,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Attach tested EXE to published release
-    if: github.event_name == 'release' && github.event.action == 'published'
+    name: Publish tested Windows EXE
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -63,7 +84,39 @@ jobs:
           name: HardwareDiagnosticsTool-win-x64
           path: publish
 
+      - name: Create tag and release with the tested EXE
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          : "${TAG:?Missing validated release version}"
+          exe=./publish/HardwareDiagnosticsTool.exe
+          test -s "$exe"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Choose a new version."
+            exit 1
+          fi
+
+          # Create the tag on the exact commit that passed the Windows tests.
+          # Never move an existing tag or overwrite a published version.
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" --silent; then
+            existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
+            if [[ "$existing" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $TAG already points to another commit. Choose a new version."
+              exit 1
+            fi
+          fi
+          gh release create "$TAG" "$exe" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Hardware Diagnostics Tool $TAG" --generate-notes
+          echo "Released [$TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload EXE to the existing release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
