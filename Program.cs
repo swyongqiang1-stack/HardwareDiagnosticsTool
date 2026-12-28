@@ -1,4 +1,4 @@
-// HardwareDiagnosticsTool 2.1 | GPL-3.0 | See ReadableReports.cs for bilingual reports.
+// HardwareDiagnosticsTool 2.2 | GPL-3.0 | See ReadableReports.cs for bilingual reports.
 // 原项目 .NET 8 + System.Diagnostics.EventLog 8.0.0，无需修改 csproj。
 // 默认扫描过去 30 天，报告仅在本机生成。 --help 查看可选参数，--self-test 运行离线测试。
 #nullable enable
@@ -56,11 +56,19 @@ internal static partial class Program
     sealed record Incident(DateTime Logged, DateTime? EstimatedShutdown, string Type, string Direction,
         string[] Facts, string[] Before, string[] Sources,
         [property: System.Text.Json.Serialization.JsonIgnore] Situation EventKind,
-        [property: System.Text.Json.Serialization.JsonIgnore] bool SleepTransition);
+        [property: System.Text.Json.Serialization.JsonIgnore] bool SleepTransition)
+    {
+        [System.Text.Json.Serialization.JsonIgnore] public int PriorCount { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore] public int SourceCount { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore] public string[] PriorSample { get; init; } = Array.Empty<string>();
+        [System.Text.Json.Serialization.JsonIgnore] public string[] SourceSample { get; init; } = Array.Empty<string>();
+    }
     sealed class Report
     {
         [System.Text.Json.Serialization.JsonIgnore]
         public Observations Seen { get; } = new();
+        [System.Text.Json.Serialization.JsonIgnore]
+        public ShareData Share { get; } = new();
         public DateTime Until { get; init; } = DateTime.UtcNow;
         public int Days { get; init; } = 30;
         public DateTime Since => Until.AddDays(-Days);
@@ -76,10 +84,11 @@ internal static partial class Program
         [System.Text.Json.Serialization.JsonIgnore]
         public Dictionary<string, string> Devices { get; } = new(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, int> ataIds = new(StringComparer.OrdinalIgnoreCase);
-        public string AtaName(string instance)
+        public string AtaName(string instance) => "ATA 实例 " + AtaIndex(instance);
+        public int AtaIndex(string instance)
         {
             if (!ataIds.TryGetValue(instance, out int id)) { id = ataIds.Count + 1; ataIds[instance] = id; }
-            return "ATA 实例 " + id;
+            return id;
         }
         public string Summary => Findings.Any(f => f.Level == "优先") ? "有优先处理项，请先查看证据与建议" :
             Incidents.Count > 0 || Findings.Count > 0 ? "发现需复核的记录" :
@@ -173,6 +182,7 @@ internal static partial class Program
             using var oldest = reader.ReadEvent();
             if (oldest?.TimeCreated is DateTime start)
             {
+                r.Share.Oldest = start;
                 r.Coverage.Add("System 最早可读记录 " + Time(start));
                 if (start.ToUniversalTime() > r.Since) r.Gap("System 可读历史短于扫描范围，可能已轮转、清理或新装系统");
             }
@@ -388,6 +398,8 @@ internal static partial class Program
         else if (pressed) { situation = Situation.Button; type = "有长按电源键记录"; area = "询问操作前是否死机或黑屏"; }
         else if (k != null || group.Any(e => e.Is(EL, 6008))) { situation = Situation.Shutdown; type = "异常关机，原因未明"; area = "核对转储设置、卡死与供电情况"; }
         else { situation = Situation.Uncertain; type = "热事件信息不足"; area = "核对热区与关机时间"; }
+        int priorCount = 0;
+        string[] priorSample = Array.Empty<string>();
         var before = new List<string>();
         if (estimate is DateTime t)
         {
@@ -396,6 +408,8 @@ internal static partial class Program
             while (lo < hi) { int mid = lo + (hi - lo) / 2; if (all[mid].At < begin) lo = mid + 1; else hi = mid; }
             var prior = all.Skip(lo).TakeWhile(e => e.At < t).Where(e =>
                 Kind(e) is "存储" or "文件系统" or "WHEA" or "显示超时" or "处理器限速" or "应用崩溃" or "转储异常" or "关机流程").ToList();
+            priorCount = prior.Count;
+            priorSample = prior.TakeLast(5).Select(EventLine).ToArray();
             foreach (var e in prior.TakeLast(30))
                 before.Add((t - e.At <= TimeSpan.FromSeconds(30) ? "30秒内 " : t - e.At <= TimeSpan.FromMinutes(5) ? "5分钟内 " : "30分钟内 ") + Show(e, r));
             if (prior.Count > 30) facts.Add($"前置事件 {prior.Count} 条，仅显示最后 30 条");
@@ -407,7 +421,13 @@ internal static partial class Program
             foreach (var g in near) facts.Add($"关机前 5 分钟有 {g.Count()} 条{g.Key}记录，时间相关，未证明因果");
         }
         else facts.Add("无可靠关机时刻，不以启动日志时间倒推 30 秒");
-        return new(group[0].At, estimate, type, area, facts.ToArray(), before.ToArray(), group.Select(e => Show(e, r)).ToArray(), situation, sleep);
+        return new(group[0].At, estimate, type, area, facts.ToArray(), before.ToArray(), group.Select(e => Show(e, r)).ToArray(), situation, sleep)
+        {
+            PriorCount = priorCount,
+            PriorSample = priorSample,
+            SourceCount = group.Count,
+            SourceSample = group.Take(8).Select(EventLine).ToArray()
+        };
     }
 
     static void Analyze(IEnumerable<Ev> input, Report r)
@@ -416,6 +436,7 @@ internal static partial class Program
             .DistinctBy(e => (e.Provider, e.Id, e.At, e.Record)).OrderBy(e => e.At).ThenBy(e => e.Record).ToList();
         var recent = all.Where(e => e.At >= r.Since).ToList();
         r.Seen.CountEvents(recent);
+        r.Share.Collect(recent);
         foreach (var g in recent.GroupBy(Kind)) r.Counts[g.Key] = g.Count();
         var boots = all.Where(e => e.Is(KG, 12)).Select(e => e.At).ToArray();
         DateTime last = r.Since.AddMinutes(-30);
@@ -582,13 +603,14 @@ internal static partial class Program
             throw new InvalidDataException("NVMe 响应长度或协议不符");
         return b.AsSpan(8 + I(24), 512).ToArray();
     }
-    static void Nvme(byte[] b, string name, Report r)
+    static void Nvme(byte[] b, string name, Report r, string diskId = "?")
     {
         if (b.Length != 512 || b.All(v => v == 0) || b.All(v => v == 255) || b[3] > 100 || b[4] > 100) throw new InvalidDataException("无效健康页");
         BigInteger N(int i) => new BigInteger(b.AsSpan(i, 16), true, false);
         int k = b[1] + 256 * b[2];
         string temp = k is > 0 and < 65535 ? (k - 273) + " °C" : "未知";
         r.Hardware.Add($"{name} · NVMe 控制器 SMART · 警告 0x{b[0]:X2}，温度 {temp}，备用 {b[3]}%，阈值 {b[4]}%，寿命消耗 {b[5]}%，通电 {N(128)} h，异常断电 {N(144)}，介质错误 {N(160)}，错误日志条目 {N(176)}");
+        r.Share.Machine.Add($"NVMe SMART | DiskId={diskId} CriticalWarning=0x{b[0]:X2} TemperatureC={(k is > 0 and < 65535 ? (k - 273).ToString(Inv) : "?")} AvailableSpare={b[3]}% SpareThreshold={b[4]}% PercentageUsed={b[5]}% PowerOnHours={N(128)} UnsafeShutdowns={N(144)} MediaErrors={N(160)} ErrorLogEntries={N(176)}");
         r.Seen.SsdRead++;
         if (b[0] == 0 && N(160) == 0 && b[3] >= b[4] && b[5] < 100) r.Seen.SsdClear++;
         if (b[0] != 0 || N(160) > 0 || b[3] < b[4])
@@ -633,6 +655,7 @@ internal static partial class Program
         string S(string n) => v.TryGetProperty(n, out var a) ? Clean(a.ToString()) : "未知";
         ulong? N(string n) => Num(S(n));
         string Props() => string.Join("，", v.EnumerateObject().Select(p => p.Name + "=" + Clean(p.Value.ToString())));
+        r.Share.Inventory(key, v);
         switch (key)
         {
             case "Empty":
@@ -671,16 +694,19 @@ internal static partial class Program
                     {
                         if (N("Number") is not ulong num || num > int.MaxValue) throw new InvalidDataException("无法唯一映射磁盘号");
                         var read = Task.Run(() => ReadNvme((int)num));
-                        Nvme(read.WaitAsync(TimeSpan.FromSeconds(12)).GetAwaiter().GetResult(), name, r);
+                        Nvme(read.WaitAsync(TimeSpan.FromSeconds(12)).GetAwaiter().GetResult(), name, r, N("Id")?.ToString(Inv) ?? "?");
                     }
-                    catch (Exception ex) { r.Gap(name + " NVMe SMART 未读取，" + ex.Message); }
+                    catch (Exception ex) { r.Share.Checks.Add("NVMe SMART unavailable | DiskId=" + (N("Id")?.ToString(Inv) ?? "?")); r.Gap(name + " NVMe SMART 未读取，" + ex.Message); }
                 }
                 return;
             case "ATA":
-                r.Hardware.Add(r.AtaName(S("Name")) + " · 厂商原始值 " + Ata(Convert.FromBase64String(v.GetProperty("Raw").GetString()!)) + "（5 重映射、9 通电、194 温度、197 待处理、198 不可纠正、199 CRC，编码以厂商为准）");
+                string attrs = Ata(Convert.FromBase64String(v.GetProperty("Raw").GetString()!));
+                r.Share.Machine.Add($"ATA #{r.AtaIndex(S("Name"))} | vendor raw: " + attrs);
+                r.Hardware.Add(r.AtaName(S("Name")) + " · 厂商原始值 " + attrs + "（5 重映射、9 通电、194 温度、197 待处理、198 不可纠正、199 CRC，编码以厂商为准）");
                 return;
             case "Predict":
                 bool failing = Eq(S("PredictFailure"), "True");
+                r.Share.Machine.Add($"ATA #{r.AtaIndex(S("InstanceName"))} | PredictFailure=" + (bool.TryParse(S("PredictFailure"), out bool prediction) ? prediction.ToString() : "?"));
                 string device = r.AtaName(S("InstanceName"));
                 r.Hardware.Add(device + " · 驱动故障预测 " + S("PredictFailure"));
                 if (failing) r.Add(Issue.Drive, "优先", device, "存储驱动返回故障预测警告", "先备份，核对厂商诊断及设备");
@@ -716,6 +742,7 @@ internal static partial class Program
     static void Dumps(Report r, string? cdb)
     {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        r.Share.DebuggerRequested = cdb != null;
         var found = new List<FileInfo>();
         void Search(string dir, string pattern, bool recursive)
         {
@@ -726,12 +753,14 @@ internal static partial class Program
                 if (folder.Attributes.HasFlag(FileAttributes.ReparsePoint)) { r.Gap(dir + " 跳过重解析点"); return; }
                 var files = folder.EnumerateFiles(pattern, opt).Where(f => f.LastWriteTimeUtc >= r.Since && f.LastWriteTimeUtc <= r.Until).ToArray();
                 r.Coverage.Add(Path.Combine(dir, pattern) + " 按修改时间找到 " + files.Length + " 个文件");
+                r.Share.Checks.Add($"{(dir.Length == 0 ? pattern : dir)} files={files.Length}");
                 found.AddRange(files);
             }
-            catch (DirectoryNotFoundException) { r.Coverage.Add(dir + " 目录不存在"); }
+            catch (DirectoryNotFoundException) { r.Share.Checks.Add(dir + " not-found"); r.Coverage.Add(dir + " 目录不存在"); }
             catch (Exception ex)
             {
                 if (ex is UnauthorizedAccessException) r.Seen.Restricted = true;
+                r.Share.Checks.Add((dir.Length == 0 ? pattern : dir) + (ex is UnauthorizedAccessException ? " access-denied" : " unavailable"));
                 r.Gap("转储目录 " + dir + " " + ex.Message);
             }
         }
@@ -802,7 +831,7 @@ internal static partial class Program
     }
 
     const string Help = """
-    HardwareDiagnosticsTool 2.1
+    HardwareDiagnosticsTool 2.2
       双击运行，或在终端使用以下选项
       --days 1..90           默认 30 天
       --out "D:\Reports"     指定报告父目录，未指定时依次尝试桌面、文档、临时目录
@@ -810,7 +839,7 @@ internal static partial class Program
       --no-pause             完成后直接退出
       --self-test            仅运行内置模拟测试，不读取本机日志或硬件
       --help                 显示帮助
-    中英文各生成一份网页和纯文本报告。详细记录保存在 report.json。
+    中英文各生成一份网页和纯文本报告，底部附有可复制的诊断资料。详细记录保存在 report.json。
     结果只写入本地。报告含设备信息、文件路径等数据，对外分享前请脱敏。
     退出码 0 完成，1 执行失败，2 参数或平台错误，3 已出报告但有采集缺口。
     """;
@@ -861,7 +890,7 @@ internal static partial class Program
             Console.WriteLine(brief.Reason);
             Console.WriteLine("打开 report-zh.html 查看中文报告，或打开 report-en.html 查看英文报告。");
             try { Console.WriteLine("报告目录 " + Save(r, folder)); }
-            catch { Console.WriteLine(Plain(brief)); Console.WriteLine(Plain(Describe(r, true))); throw; }
+            catch { Console.WriteLine(Plain(brief, Appendix(r, false))); Console.WriteLine(Plain(Describe(r, true), Appendix(r, true))); throw; }
             return r.Gaps.Count > 0 ? 3 : 0;
         }
         catch (ArgumentException ex) { Console.Error.WriteLine(ex.Message + "\n" + Help); return 2; }

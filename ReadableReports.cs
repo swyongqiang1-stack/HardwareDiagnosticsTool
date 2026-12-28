@@ -215,7 +215,7 @@ internal static partial class Program
     }
 
 
-    static string Plain(Brief b)
+    static string Plain(Brief b, string appendix = "")
     {
         string L(string zh, string en) => b.English ? en : zh;
         var s = new StringBuilder();
@@ -231,10 +231,39 @@ internal static partial class Program
         Section(L("检查发现", "What we found"), b.Observations);
         Section(L("相关日期（本机时间）", "Key dates (local time)"), b.Dates);
         s.AppendLine().AppendLine(L("检查范围", "Scope")).AppendLine(b.Scope);
+        if (appendix.Length > 0)
+        {
+            s.AppendLine().AppendLine(L("供 AI 分析的关键信息", "Key data for AI analysis"));
+            s.AppendLine(L("分享前请核对设备信息和应用名称。只需复制下方两条分隔线之间的内容。", "Check device details and app names before sharing. Copy the text between the two markers."));
+            s.AppendLine("--- BEGIN DIAGNOSTICS ---").AppendLine(appendix).AppendLine("--- END DIAGNOSTICS ---");
+        }
         return s.ToString();
     }
 
-    static string Html(Brief b)
+    // Only this fixed script is allowed by the offline report. Untrusted data
+    // stays in the escaped textarea, never in the script or a network request.
+    const string CopyScript = """
+    (() => {
+      const button = document.getElementById('copy');
+      if (!button) return;
+      const text = document.getElementById('evidence');
+      const status = document.getElementById('copy-result');
+      button.hidden = false;
+      button.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(text.value);
+          status.textContent = button.dataset.ok;
+        } catch {
+          document.getElementById('raw').open = true;
+          text.focus();
+          text.select();
+          status.textContent = button.dataset.manual;
+        }
+      });
+    })();
+    """;
+
+    static string Html(Brief b, string appendix = "")
     {
         string L(string zh, string en) => b.English ? en : zh;
         string E(string value) => WebUtility.HtmlEncode(value);
@@ -249,13 +278,32 @@ internal static partial class Program
         }
         var extra = b.Dates.Count == 0 ? "" : $"<details><summary>{L("查看相关日期（本机时间）", "View key dates (local time)")}</summary>" +
             string.Concat(b.Dates.Select(x => "<p>" + E(x) + "</p>")) + "</details>";
+        string script = CopyScript.Replace("\r\n", "\n");
+        string hash = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(script)));
+        string appendixBlock = appendix.Length == 0 ? "" : $$"""
+        <section class="appendix">
+          <div class="tools">
+            <h2>{{L("供 AI 分析的关键信息", "Key data for AI analysis")}}</h2>
+            <button type="button" hidden id="copy" data-ok="{{L("已复制诊断资料", "Diagnostic data copied")}}"
+              data-manual="{{L("已选中，请按 Ctrl+C 或使用系统复制功能", "Text selected. Press Ctrl+C or use your device’s Copy command.")}}">{{L("复制关键信息", "Copy key data")}}</button>
+          </div>
+          <p>{{L("仅复制到本机剪贴板。分享前请核对设备信息和应用名称。", "Copies to your clipboard only. Check device details and app names before sharing.")}}</p>
+          <output id="copy-result" role="status" aria-live="polite"></output>
+          <details id="raw">
+            <summary>{{L("查看或手动复制诊断资料", "Review or select the diagnostic data")}}</summary>
+            <textarea id="evidence" readonly spellcheck="false" aria-label="{{L("诊断资料", "Diagnostic data")}}">{{E(appendix)}}</textarea>
+          </details>
+          <pre>{{E(appendix)}}</pre>
+        </section>
+        <script>{{script}}</script>
+        """;
         return $$"""
         <!doctype html>
         <html lang="{{lang}}">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
-          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{{hash}}'; base-uri 'none'; form-action 'none'">
           <title>{{title}}</title>
           <style>
           *{box-sizing:border-box}
@@ -275,6 +323,14 @@ internal static partial class Program
           footer{margin-top:15px;line-height:1.65}footer small{letter-spacing:.3px}
           @media(max-width:820px){main{margin:0;border:0;border-radius:0;padding:24px 5vw}article{padding:14px 16px}body{background:white} }
           @media print{body{background:white;font-size:11pt}main{padding:0;margin:0;border:0}details,li{break-inside:avoid} }
+          .appendix{margin-top:20px;padding:16px 18px;border-radius:10px;background:#f1f6fa;font-size:14px}
+          .tools{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+          .tools h2{margin:0;font-size:17px}.appendix p{margin:8px 0;color:#435b6c}
+          .appendix details{margin:10px 0 0;padding-top:10px}.appendix button{background:#105c60;color:white;border:0;border-radius:6px;font:inherit;font-weight:600;padding:9px 15px;cursor:pointer}
+          .appendix button:hover{background:#0a4548}.appendix output{font-weight:600;color:#115e54}
+          textarea{width:100%;height:20rem;margin-top:12px;resize:vertical;padding:12px;border:1px solid #becfd8;border-radius:6px;background:white;color:#142c40;font:13px/1.6 Consolas,monospace;overflow-wrap:anywhere}
+          pre{display:none}
+          @media print{.appendix{break-before:page}.appendix details,.appendix button,output{display:none}pre{display:block;white-space:pre-wrap;overflow-wrap:anywhere;font:9pt/1.4 monospace} }
           </style>
         </head>
         <body><main>
@@ -287,7 +343,8 @@ internal static partial class Program
           {{Section(L("接下来怎么做", "What to do next"), b.Actions, true)}}
           {{Section(L("检查发现", "What we found"), b.Observations)}}
           {{extra}}
-          <footer><p>{{E(b.Scope)}}</p><small>HardwareDiagnosticsTool 2.1</small></footer>
+          <footer><p>{{E(b.Scope)}}</p><small>HardwareDiagnosticsTool 2.2</small></footer>
+          {{appendixBlock}}
         </main></body>
         </html>
         """;
@@ -297,9 +354,10 @@ internal static partial class Program
     {
         var zh = Describe(r, false);
         var en = Describe(r, true);
+        string zhData = Appendix(r, false), enData = Appendix(r, true);
         return new[]{
-            ("report-zh.html",Html(zh)),("report-en.html",Html(en)),
-            ("report-zh.txt",Plain(zh)),("report-en.txt",Plain(en)),
+            ("report-zh.html",Html(zh,zhData)),("report-en.html",Html(en,enData)),
+            ("report-zh.txt",Plain(zh,zhData)),("report-en.txt",Plain(en,enData)),
             ("report.json",JsonSerializer.Serialize(r,JsonOptions))
         };
     }

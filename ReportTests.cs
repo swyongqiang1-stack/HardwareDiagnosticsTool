@@ -68,6 +68,50 @@ internal static partial class Program
             var x = Sim(30); x.Add(i, "复核", "设备", "详情", "建议");
             return Describe(x, false).Tone == Tone.Review && !Regex.IsMatch(Plain(Describe(x, true)), @"[\u3400-\u9fff]");
         }));
+        string Data(Report x) => Appendix(x, true);
+        test("appendix keeps summary unchanged", () => files.Single(x => x.Name == "report-zh.txt").Content.StartsWith(Plain(zh), StringComparison.Ordinal) &&
+             files.Single(x => x.Name == "report-en.txt").Content.StartsWith(Plain(en), StringComparison.Ordinal));
+        test("portable copies in both languages", () => files.Where(x => x.Name != "report.json").All(x => x.Content.Contains("BugcheckCode=0x0") && x.Content.Contains("PowerButtonTimestamp=0") && x.Content.Contains("MediaErrors=0")));
+        test("clipboard control after scope", () => files.Where(x => x.Name.EndsWith(".html")).All(x => x.Content.IndexOf("id=\"copy\"", StringComparison.Ordinal) > x.Content.IndexOf("</footer>", StringComparison.Ordinal)));
+        test("last section contains time window", () => Data(mix).Contains(Time(mix.Since)) && Data(mix).Contains(Time(mix.Until)) && Data(mix).Contains("incidents=2"));
+        test("missing is distinct from zero in copy", () => Data(Sim(7, E(KP, 41, 1))).Contains("BugcheckCode=? PowerButtonTimestamp=?"));
+        test("stop parameters in copy", () =>
+        {
+            var e = ShutdownEvent(1); e.Data["BugcheckCode"] = "292"; e.Data["BugcheckParameter1"] = "0x4";
+            return Data(Sim(7, e)).Contains("BugcheckCode=0x124 P1-P4=0x4,?,?,?");
+        });
+        test("disk identifier retained", () =>
+        {
+            var e = E("disk", 51, 2); e.Data["#0"] = @"\Device\Harddisk1\DR3";
+            return Data(Sim(30, e)).Contains(@"device=\Device\Harddisk1\DR3");
+        });
+        test("WHEA numeric evidence retained", () =>
+        {
+            var w = E(WH, 17, 1); w.Data["Bus"] = "0x1"; w.Data["ApicId"] = "4";
+            return Data(Sim(30, w)).Contains("severity=corrected ApicId=4 Bus=0x1");
+        });
+        test("no private paths or serial numbers", () =>
+        {
+            var e = E("Application Error", 1000, 2); e.Data["AppName"] = @"C:\Users\ExampleUser\Demo.exe";
+            var x = Sim(30, e); x.Gap("ExampleUser"); x.Dumps.Add(new Dump(@"C:\Users\ExampleUser\crash.dmp", at, "MDMP", null, Array.Empty<ulong>(), new[] { "IMAGE_NAME: C:\\Users\\ExampleUser\\file" }));
+            InventoryRow("""{"K":"PC","V":{"Model":"ExampleModel","SerialNumber":"ExampleSerial","Name":"ExampleUser"}}""", x);
+            var a = Data(x);
+            return a.Contains("app=Demo.exe") && a.Contains("ExampleModel") && !a.Contains("ExampleUser") && !a.Contains("ExampleSerial");
+        });
+        test("HTML evidence escaped", () =>
+        {
+            var t = Html(en, "</textarea><script>alert(1)</script>");
+            return t.Contains("&lt;/textarea&gt;") && !t.Contains("<script>alert(1)");
+        });
+        test("event sample cap preserves totals", () =>
+        {
+            var t = Data(Sim(30, Enumerable.Range(0, 20).Select(i => E("disk", 51, i)).ToArray()));
+            return t.Contains("disk/51 x20") && Regex.Matches(t, "disk/51 #").Count == 5;
+        });
+        test("explicit coverage gaps", () => Data(mix).Contains("gaps=1") && Data(mix).Contains("accessDenied=True") && !Data(mix).Contains("evil"));
+        test("missing results distinct from passed test", () => Data(Sim(7)).Contains("MemoryDiagnostics=0") && Data(Sim(7)).Contains("does not mean a passed test"));
+        test("both technical sections remain local", () => files.Where(x => x.Name.EndsWith(".html")).All(x => x.Content.Contains("default-src 'none'") && x.Content.Contains("script-src 'sha256-") && !x.Content.Contains("https://")));
+
     }
 }
 
