@@ -1,93 +1,63 @@
-# Windows Reboot Diagnostics
+# HardwareDiagnosticsTool · Windows PC diagnostics
 
-A lightweight Windows diagnostic tool that helps identify possible hardware-related causes of unexpected reboots, freezes, and BSOD crashes by analyzing native Windows Event Logs.
+**English** · [简体中文](README_CN.md) · [Download the latest release](https://github.com/swyongqiang1-stack/HardwareDiagnosticsTool/releases/latest)
 
-## Why I Built This
+After an unexpected restart, shutdown or blue screen, check **what happened, whether it happened again and what to try first**. One scan combines Windows events, drive health readings and crash file details into reports in English and Simplified Chinese.
 
-When troubleshooting Windows notebooks in production environments, users often report:
+## Download and run
 
-- Random reboots
-- Sudden power loss
-- System freezes
-- Blue screen crashes (BSOD)
+1. Open [Releases](https://github.com/swyongqiang1-stack/HardwareDiagnosticsTool/releases) and download `HardwareDiagnosticsTool.exe` under **Assets**. The Windows 10 / 11 x64 build includes the .NET runtime.
+2. Double-click the EXE to check the last 30 days. If the report mentions restricted access, right-click the EXE and choose **Run as administrator** to scan again.
+3. Open **`report-en.html`** in the folder shown at the end of the scan. The console prompts are in Chinese. Look for `HardwareDiag-…` on your desktop. If the tool cannot write there, it tries Documents and then the temporary folder.
 
-Finding the root cause usually requires manually reviewing multiple event logs, which can be time-consuming and inconsistent.
+> This guide covers version 2.2 on `main`. If the latest release lacks bilingual reports or the copy button, open the latest successful `main` build in [Actions](https://github.com/swyongqiang1-stack/HardwareDiagnosticsTool/actions/workflows/build.yml). Under **Artifacts**, download `HardwareDiagnosticsTool-win-x64` and extract the archive before running the EXE.
 
-This tool automates the correlation of several important Windows event sources and generates a simple diagnostic report.
+## Read the report
 
-## Features
+Start with the summary and **What to do next**, then review **What we found** and the dates. Windows may log an unexpected shutdown at the next startup. When an estimate is available, the report distinguishes the shutdown time from the time Windows logged it.
 
-### Kernel-Power Event Analysis
+Each scan writes five files.
 
-Detects and analyzes:
+- **Browser reports** · `report-zh.html` and `report-en.html` open in your browser.
+- **Plain text** · `report-zh.txt` and `report-en.txt` are easy to copy or forward.
+- **Detailed records** · `report.json` contains readings and details of incomplete checks.
 
-- Event ID 41
-- Bugcheck Codes
-- Unexpected shutdown events
-- Power button shutdown records
+### Share evidence with AI or a technician
 
-### WHEA Hardware Error Analysis
+At the bottom of the browser report, find **Key data for AI analysis** and select **Copy key data**. In the text report, copy the section between the two markers at the end. It includes device models, driver versions, drive health, an incident timeline, event IDs and gaps in data collection.
 
-Detects:
+The button only copies text to your clipboard. Review device details and app names before sharing. Keep `report.json` local because it may include file paths.
 
-- CPU Machine Check Exceptions
-- Cache hierarchy errors
-- PCIe bus errors
-- Hardware architecture faults
+### What the results mean
 
-### Memory Diagnostics Detection
+An unexpected shutdown record indicates that Windows did not shut down cleanly. That alone cannot identify a faulty power supply. The tool reads existing memory test results without directly testing RAM, the motherboard or the power supply. Missing records cannot rule out a fault.
 
-Checks Windows Memory Diagnostic results and identifies confirmed memory-related issues.
+## Command line (optional)
 
-### Storage Error Detection
+Open PowerShell in the folder containing the EXE. This command checks the last seven days and writes the reports to a new folder under the specified directory.
 
-Reviews:
+```powershell
+.\HardwareDiagnosticsTool.exe --days 7 --out "$HOME\Reports"
+```
 
-- Disk driver errors
-- NTFS critical events
+- `--days` accepts 1 to 90 days. Add `--no-pause` to exit automatically.
+- Run `--help` or `--self-test` on its own for usage information or offline tests.
+- `--cdb` takes the full path to a trusted local Windows debugger, `cdb.exe`, to analyze up to three recent crash dumps.
 
-### Thermal Shutdown Detection
+Exit codes describe the scan. **0** means completed, **1** means execution failed, **2** indicates invalid arguments or an unsupported platform, and **3** means reports were saved with gaps in data collection.
 
-Detects emergency thermal shutdown events caused by overheating.
+## Build and release (maintainers)
 
-## Diagnostic Categories
+From the repository root on Windows with the .NET 8 SDK installed, run the following commands.
 
-The tool estimates the likelihood of issues related to:
+```powershell
+dotnet publish HardwareDiagnosticsTool.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:PublishReadyToRun=true -o publish
+.\publish\HardwareDiagnosticsTool.exe --self-test
+```
 
-- CPU
-- RAM
-- SSD / HDD
-- Power Delivery / Motherboard
-- GPU
-
-## Example Output
-
-The report includes:
-
-- Suspected faulty component
-- Hardware instability scores
-- Event log evidence
-- Recommended troubleshooting actions
-
-## Requirements
-
-- Windows 10
-- Windows 11
-- Windows Server 2019+
-- .NET Runtime
-
-Administrator privileges are recommended for complete event log access.
-
-## Limitations
-
-This tool does not directly test hardware.
-
-It provides a probability-based assessment using Windows event telemetry and should be used as a troubleshooting aid rather than a definitive hardware diagnosis.
+- **Push to `main`** to run the [workflow](.github/workflows/build.yml). It builds and tests the EXE, then saves it under Artifacts in Actions without creating a GitHub Release.
+- **Publish a new version** by opening [Build and Release exe](https://github.com/swyongqiang1-stack/HardwareDiagnosticsTool/actions/workflows/build.yml) and selecting **Run workflow**. Choose `main` and enter an unused three-part version such as `2.2.0` or `v2.2.0`. The workflow rejects `V2.2`. After the tests pass, it creates the tag and GitHub Release and attaches the EXE.
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 (GPL-3.0).
-
-You are free to use, modify, and distribute this software under the terms of the GPL-3.0 license.
-
-See the LICENSE file for details.
+[GNU GPL v3.0](LICENSE)
