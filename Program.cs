@@ -1,4 +1,4 @@
-// HardwareDiagnosticsTool 2.0 | GPL-3.0 | 用此文件完整替换原仓库的 Program.cs
+// HardwareDiagnosticsTool 2.1 | GPL-3.0 | See ReadableReports.cs for bilingual reports.
 // 原项目 .NET 8 + System.Diagnostics.EventLog 8.0.0，无需修改 csproj。
 // 默认扫描过去 30 天，报告仅在本机生成。 --help 查看可选参数，--self-test 运行离线测试。
 #nullable enable
@@ -24,7 +24,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace HardwareDiagnosticsTool;
 
-internal static class Program
+internal static partial class Program
 {
     const string KP = "Microsoft-Windows-Kernel-Power", KG = "Microsoft-Windows-Kernel-General",
         WH = "Microsoft-Windows-WHEA-Logger", MEM = "Microsoft-Windows-MemoryDiagnostics-Results",
@@ -51,12 +51,16 @@ internal static class Program
         public bool Is(string p, params int[] ids) => Eq(p, Provider) && (ids.Length == 0 || ids.Contains(Id));
         public string Ref => $"{Provider}/{Id} #{Record?.ToString() ?? "?"}";
     }
-    sealed record Finding(string Level, string Area, string Detail, string Action);
+    sealed record Finding(string Level, string Area, string Detail, string Action, [property: System.Text.Json.Serialization.JsonIgnore] Issue Code);
     sealed record Dump(string File, DateTime Written, string Format, ulong? Code, ulong[] Args, string[] Debug);
     sealed record Incident(DateTime Logged, DateTime? EstimatedShutdown, string Type, string Direction,
-        string[] Facts, string[] Before, string[] Sources);
+        string[] Facts, string[] Before, string[] Sources,
+        [property: System.Text.Json.Serialization.JsonIgnore] Situation EventKind,
+        [property: System.Text.Json.Serialization.JsonIgnore] bool SleepTransition);
     sealed class Report
     {
+        [System.Text.Json.Serialization.JsonIgnore]
+        public Observations Seen { get; } = new();
         public DateTime Until { get; init; } = DateTime.UtcNow;
         public int Days { get; init; } = 30;
         public DateTime Since => Until.AddDays(-Days);
@@ -81,9 +85,9 @@ internal static class Program
             Incidents.Count > 0 || Findings.Count > 0 ? "发现需复核的记录" :
             Gaps.Count > 0 ? "采集不完整，无法全面判断" : "已读取的项目中未发现目标故障信号";
         public void Gap(string msg) => Gaps.Add(Clean(msg));
-        public void Add(string level, string area, string detail, string action)
+        public void Add(Issue code, string level, string area, string detail, string action)
         {
-            var f = new Finding(level, area, detail, action);
+            var f = new Finding(level, area, detail, action, code);
             if (!Findings.Contains(f)) Findings.Add(f);
         }
     }
@@ -181,6 +185,7 @@ internal static class Program
         Scan("System", "磁盘与文件系统", "EventID=7 or EventID=51 or EventID=55 or EventID=129 or EventID=153 or EventID=157", 30000);
         Scan("System", "显示及处理器", "EventID=4101 or EventID=37", 10000);
         Scan("Application", "应用崩溃", "Provider[@Name='Application Error'] and EventID=1000", 5000);
+        r.Seen.LogsLimited = r.Gaps.Count > 0;
         return events;
     }
     static readonly string[] Controllers = { "storahci", "stornvme", "storport", "iaStorA", "iaStorAC", "iaStorAVC", "iaStorVD", "iaStorV", "Microsoft-Windows-StorPort", "UASPStor", "storvsc", "vhdmp" };
@@ -341,7 +346,8 @@ internal static class Program
         if (pressed) facts.Add("有长按电源键线索，可能是在死机后操作");
         if (k != null && button == null) facts.Add("电源键时间戳缺失或无效");
         if (k != null && Num(k.Get("BugcheckCode")) is null or > uint.MaxValue) facts.Add("停止码字段缺失或无效");
-        if (Num(k?.Get("SleepInProgress")) > 0 || Eq(k?.Get("ConnectedStandbyInProgress"), "true")) facts.Add("检查睡眠或待机状态转换");
+        bool sleep = Num(k?.Get("SleepInProgress")) > 0 || Eq(k?.Get("ConnectedStandbyInProgress"), "true");
+        if (sleep) facts.Add("检查睡眠或待机状态转换");
         bool heat = group.Any(VerifiedThermal);
         if (heat) facts.Add("记录了热保护关机，核对热区与散热");
         var times = group.Where(e => e.Is(EL, 6008) || VerifiedThermal(e)).Select(Shutdown)
@@ -350,10 +356,11 @@ internal static class Program
         if (times.Length > 1 && times.Max() - times.Min() > TimeSpan.FromMinutes(2))
         { estimate = null; facts.Add("关机时刻冲突，未关联故障前事件"); }
         string type, area;
-        if (conflict || heat && codes.Length > 0) { type = "记录冲突"; area = "核对原始事件及转储，暂不合并归因"; }
+        Situation situation;
+        if (conflict || heat && codes.Length > 0) { situation = Situation.Conflict; type = "记录冲突"; area = "核对原始事件及转储，暂不合并归因"; }
         else if (codes.Length > 0)
         {
-            type = "蓝屏或系统停止"; area = PathFor(codes[0], p1.Length == 1 ? p1[0] : null);
+            situation = Situation.Crash; type = "蓝屏或系统停止"; area = PathFor(codes[0], p1.Length == 1 ? p1[0] : null);
             var targets = group.Where(x => Kind(x) == "系统错误报告").Select(x => x.Get("param2") ?? x.Get("#1"))
                 .Where(s => !string.IsNullOrWhiteSpace(s)).ToArray();
             var linked = r.Dumps.Where(d => targets.Any(t => Eq(t, d.File))).ToArray();
@@ -377,10 +384,10 @@ internal static class Program
                 }
             }
         }
-        else if (heat) { type = "热保护关机"; area = "检查散热、风扇和固件，避免高负载复现"; }
-        else if (pressed) { type = "有长按电源键记录"; area = "询问操作前是否死机或黑屏"; }
-        else if (k != null || group.Any(e => e.Is(EL, 6008))) { type = "异常关机，原因未明"; area = "核对转储设置、卡死与供电情况"; }
-        else { type = "热事件信息不足"; area = "核对热区与关机时间"; }
+        else if (heat) { situation = Situation.Heat; type = "热保护关机"; area = "检查散热、风扇和固件，避免高负载复现"; }
+        else if (pressed) { situation = Situation.Button; type = "有长按电源键记录"; area = "询问操作前是否死机或黑屏"; }
+        else if (k != null || group.Any(e => e.Is(EL, 6008))) { situation = Situation.Shutdown; type = "异常关机，原因未明"; area = "核对转储设置、卡死与供电情况"; }
+        else { situation = Situation.Uncertain; type = "热事件信息不足"; area = "核对热区与关机时间"; }
         var before = new List<string>();
         if (estimate is DateTime t)
         {
@@ -400,7 +407,7 @@ internal static class Program
             foreach (var g in near) facts.Add($"关机前 5 分钟有 {g.Count()} 条{g.Key}记录，时间相关，未证明因果");
         }
         else facts.Add("无可靠关机时刻，不以启动日志时间倒推 30 秒");
-        return new(group[0].At, estimate, type, area, facts.ToArray(), before.ToArray(), group.Select(e => Show(e, r)).ToArray());
+        return new(group[0].At, estimate, type, area, facts.ToArray(), before.ToArray(), group.Select(e => Show(e, r)).ToArray(), situation, sleep);
     }
 
     static void Analyze(IEnumerable<Ev> input, Report r)
@@ -408,6 +415,7 @@ internal static class Program
         var all = input.Where(e => e.At >= r.Since.AddMinutes(-30) && e.At <= r.Until && Kind(e) != "")
             .DistinctBy(e => (e.Provider, e.Id, e.At, e.Record)).OrderBy(e => e.At).ThenBy(e => e.Record).ToList();
         var recent = all.Where(e => e.At >= r.Since).ToList();
+        r.Seen.CountEvents(recent);
         foreach (var g in recent.GroupBy(Kind)) r.Counts[g.Key] = g.Count();
         var boots = all.Where(e => e.Is(KG, 12)).Select(e => e.At).ToArray();
         DateTime last = r.Since.AddMinutes(-30);
@@ -427,35 +435,35 @@ internal static class Program
         if (recent.Any(e => Kind(e) == "系统错误报告" && !Stop(e).Code.HasValue)) r.Gap("部分 1001 无法提取停止码，未作为蓝屏依据");
         if (recent.Any(e => e.Is(KP, 41) && Num(e.Get("BugcheckCode")) is null or > uint.MaxValue)) r.Gap("部分 41 缺少有效停止码");
         if (recent.Any(e => e.Is(KP, 86) && !VerifiedThermal(e))) r.Gap("部分热事件缺少有效热区或时间");
-        if (recent.Any(VerifiedThermal)) r.Add("优先", "散热", "系统记录了热保护关机", "检查热区、风扇与固件，避免高负载测试");
+        if (recent.Any(VerifiedThermal)) r.Add(Issue.Heat, "优先", "散热", "系统记录了热保护关机", "检查热区、风扇与固件，避免高负载测试");
         var tests = recent.Where(e => e.Is(MEM)).ToList();
         r.Coverage.Add(tests.Count == 0 ? "内存测试未见结果，未主动运行内存测试" : "最近内存测试 " + Time(tests[^1].At) + " " + Memory(tests[^1]));
         if (tests.Any(e => Memory(e) == "检测失败"))
         {
             var fail = tests.Last(e => Memory(e) == "检测失败");
             bool later = tests.Any(e => e.At > fail.At && Memory(e) == "该次通过");
-            r.Add(later ? "复核" : "优先", "内存子系统", Time(fail.At) + " 测试失败" + (later ? "，后续有通过记录" : ""),
+            r.Add(Issue.Memory, later ? "复核" : "优先", "内存子系统", Time(fail.At) + " 测试失败" + (later ? "，后续有通过记录" : ""),
                 "复测内存稳定性，核对频率、插槽及内存控制器，不能指定某根内存条");
         }
         if (tests.Any(e => Memory(e) is "结果未识别" or "字段冲突")) r.Gap("内存结果缺失或冲突，请核对原始记录");
-        if (recent.Any(e => e.Is("disk", 7))) r.Add("优先", "磁盘", "有坏块事件", "先备份，核对设备编号及厂商检测结果");
-        if (recent.Any(e => Kind(e) is "存储" or "文件系统")) r.Add("复核", "存储路径", "有 I/O、移除或文件系统记录", "先确认受影响的卷和设备，再查备份、控制器、驱动及连接");
-        if (recent.Any(e => e.Is("Display", 4101))) r.Add("复核", "图形", "显示驱动超时恢复", "检查驱动版本、负载及 LiveKernelReports");
-        if (recent.Any(e => Kind(e) == "处理器限速")) r.Add("复核", "处理器", "固件限制过处理器速度", "核对功耗策略及散热，不据此判定 CPU 损坏");
-        if (recent.Any(e => Kind(e) == "转储异常")) r.Add("复核", "转储", "存在 volmgr 异常", "检查转储配置、页面文件和可用空间");
+        if (recent.Any(e => e.Is("disk", 7))) r.Add(Issue.BadBlock, "优先", "磁盘", "有坏块事件", "先备份，核对设备编号及厂商检测结果");
+        if (recent.Any(e => Kind(e) is "存储" or "文件系统")) r.Add(Issue.Storage, "复核", "存储路径", "有 I/O、移除或文件系统记录", "先确认受影响的卷和设备，再查备份、控制器、驱动及连接");
+        if (recent.Any(e => e.Is("Display", 4101))) r.Add(Issue.Graphics, "复核", "图形", "显示驱动超时恢复", "检查驱动版本、负载及 LiveKernelReports");
+        if (recent.Any(e => Kind(e) == "处理器限速")) r.Add(Issue.Cpu, "复核", "处理器", "固件限制过处理器速度", "核对功耗策略及散热，不据此判定 CPU 损坏");
+        if (recent.Any(e => Kind(e) == "转储异常")) r.Add(Issue.DumpFailure, "复核", "转储", "存在 volmgr 异常", "检查转储配置、页面文件和可用空间");
         var wh = recent.Where(e => e.Is(WH)).ToArray();
         if (wh.Length > 0)
         {
             if (wh.Any(e => e.Get("CPER") == "记录结构未识别")) r.Gap("部分 WHEA 原始记录无法验证，仅展示可读字段");
             bool severe = wh.Any(Severe);
-            r.Add(severe ? "优先" : "复核", "WHEA", $"{wh.Length} 条记录，含 {wh.Count(Corrected)} 条常见已纠正事件",
+            r.Add(Issue.Hardware, severe ? "优先" : "复核", "WHEA", $"{wh.Length} 条记录，含 {wh.Count(Corrected)} 条常见已纠正事件",
                 "核对错误记录、重复 APIC/Bank 或 PCIe 路径，报告端口可能只是上游设备");
             foreach (var g in wh.GroupBy(e => Whea(e, r)).OrderByDescending(g => g.Count()).Take(10))
                 r.History.Add($"WHEA ×{g.Count()} {g.Key}");
         }
         if (recent.Count > 300) r.Coverage.Add($"详细时间线显示最近 300 / {recent.Count} 条，统计使用全部匹配记录");
         r.Timeline.AddRange(recent.TakeLast(300).Reverse().Select(e => Show(e, r)));
-        if (r.Dumps.Any(x => x.Code != null)) r.Add("复核", "转储", "存在可读的内核错误码", "结合文件时间与事件核对，LiveKernelReports 可能未引发重启");
+        if (r.Dumps.Any(x => x.Code != null)) r.Add(Issue.Dump, "复核", "转储", "存在可读的内核错误码", "结合文件时间与事件核对，LiveKernelReports 可能未引发重启");
     }
 
     // 仅执行本机的固定查询。以 UTF-8 JSON 逐项接收，失败的查询各自记录。
@@ -581,10 +589,12 @@ internal static class Program
         int k = b[1] + 256 * b[2];
         string temp = k is > 0 and < 65535 ? (k - 273) + " °C" : "未知";
         r.Hardware.Add($"{name} · NVMe 控制器 SMART · 警告 0x{b[0]:X2}，温度 {temp}，备用 {b[3]}%，阈值 {b[4]}%，寿命消耗 {b[5]}%，通电 {N(128)} h，异常断电 {N(144)}，介质错误 {N(160)}，错误日志条目 {N(176)}");
+        r.Seen.SsdRead++;
+        if (b[0] == 0 && N(160) == 0 && b[3] >= b[4] && b[5] < 100) r.Seen.SsdClear++;
         if (b[0] != 0 || N(160) > 0 || b[3] < b[4])
-            r.Add("优先", name, $"NVMe 警告 0x{b[0]:X2}，累计介质错误 {N(160)}，备用 {b[3]}% / 阈值 {b[4]}%",
+            r.Add(Issue.Drive, "优先", name, $"NVMe 警告 0x{b[0]:X2}，累计介质错误 {N(160)}，备用 {b[3]}% / 阈值 {b[4]}%",
                 "先备份，核对厂商诊断与后续计数增量。累计值不代表本次重启原因");
-        if (b[5] >= 100) r.Add("复核", name, "NVMe 估算寿命消耗达到 100% 或以上", "核对厂商耐久度并安排备份");
+        if (b[5] >= 100) r.Add(Issue.Wear, "复核", name, "NVMe 估算寿命消耗达到 100% 或以上", "核对厂商耐久度并安排备份");
     }
     static string Ata(byte[] raw)
     {
@@ -632,28 +642,28 @@ internal static class Program
             case "Error": r.Gap(v.ToString()); return;
             case "PCI":
                 if (S("PNPDeviceID") != "未知") r.Devices[S("PNPDeviceID")] = S("Name");
-                if (N("ConfigManagerErrorCode") > 0) r.Add("复核", "PCI " + S("Name"), "设备状态码 " + S("ConfigManagerErrorCode"), "核对设备管理器，可能是主动禁用");
+                if (N("ConfigManagerErrorCode") > 0) r.Add(Issue.Device, "复核", "PCI " + S("Name"), "设备状态码 " + S("ConfigManagerErrorCode"), "核对设备管理器，可能是主动禁用");
                 return;
             case "Battery":
                 if (N("Design") is ulong design && design > 0 && design < uint.MaxValue && N("Full") is ulong full && full > 0 && full < uint.MaxValue)
                 {
                     double percent = 100d * full / design;
                     r.Hardware.Add($"电池 · 满充 {full} / 设计 {design}，容量比 {percent:F1}%");
-                    if (percent < 80) r.Add("复核", "电池", $"容量比 {percent:F1}%", "80% 为提示阈值，不能据此判断掉电原因");
+                    if (percent < 80) r.Add(Issue.Battery, "复核", "电池", $"容量比 {percent:F1}%", "80% 为提示阈值，不能据此判断掉电原因");
                 }
                 else r.Gap("电池容量数据不足");
                 return;
             case "Disk" when v.TryGetProperty("ForId", out _):
                 r.Hardware.Add("磁盘计数 · " + Props());
                 if (N("ReadErrorsUncorrected") > 0 || N("WriteErrorsUncorrected") > 0)
-                    r.Add("优先", "物理盘 ID " + S("ForId"), "存在累计不可纠正读写错误", "检查备份，核对厂商诊断及计数变化");
+                    r.Add(Issue.Drive, "优先", "物理盘 ID " + S("ForId"), "存在累计不可纠正读写错误", "检查备份，核对厂商诊断及计数变化");
                 if (N("Temperature") == null && N("Wear") == null && N("ReadErrorsUncorrected") == null && N("WriteErrorsUncorrected") == null) r.Gap("物理盘 " + S("ForId") + " 可靠性计数缺失");
                 return;
             case "Disk":
                 string name = "物理盘 " + S("Id") + " " + S("Name");
                 r.Hardware.Add("磁盘 · " + Props());
-                if (Eq(S("Health"), "Unhealthy") || S("Health") == "2") r.Add("优先", name, "Windows 报告 Unhealthy", "优先备份，使用厂商诊断");
-                else if (Eq(S("Health"), "Warning") || S("Health") == "1") r.Add("复核", name, "Windows 报告 Warning", "检查存储状态");
+                if (Eq(S("Health"), "Unhealthy") || S("Health") == "2") r.Add(Issue.Drive, "优先", name, "Windows 报告 Unhealthy", "优先备份，使用厂商诊断");
+                else if (Eq(S("Health"), "Warning") || S("Health") == "1") r.Add(Issue.Drive, "复核", name, "Windows 报告 Warning", "检查存储状态");
                 else if (!Eq(S("Health"), "Healthy") && S("Health") != "0") r.Gap(name + " 健康状态未确定");
                 if (Eq(S("Bus"), "NVMe") || S("Bus") == "17")
                 {
@@ -673,7 +683,7 @@ internal static class Program
                 bool failing = Eq(S("PredictFailure"), "True");
                 string device = r.AtaName(S("InstanceName"));
                 r.Hardware.Add(device + " · 驱动故障预测 " + S("PredictFailure"));
-                if (failing) r.Add("优先", device, "存储驱动返回故障预测警告", "先备份，核对厂商诊断及设备");
+                if (failing) r.Add(Issue.Drive, "优先", device, "存储驱动返回故障预测警告", "先备份，核对厂商诊断及设备");
                 return;
             default: r.Hardware.Add(key + " · " + Props()); return;
         }
@@ -719,7 +729,11 @@ internal static class Program
                 found.AddRange(files);
             }
             catch (DirectoryNotFoundException) { r.Coverage.Add(dir + " 目录不存在"); }
-            catch (Exception ex) { r.Gap("转储目录 " + dir + " " + ex.Message); }
+            catch (Exception ex)
+            {
+                if (ex is UnauthorizedAccessException) r.Seen.Restricted = true;
+                r.Gap("转储目录 " + dir + " " + ex.Message);
+            }
         }
         Search("Minidump", "*.dmp", false);
         Search("", "MEMORY.DMP", false);
@@ -747,83 +761,20 @@ internal static class Program
                 if (d.Code == null && d.Debug.Length == 0) r.Gap(f.Name + " 未能解析停止码");
                 r.Dumps.Add(d);
             }
-            catch (Exception ex) { r.Gap(f.Name + " 转储读取失败 " + ex.Message); }
+            catch (Exception ex)
+            {
+                if (ex is UnauthorizedAccessException) r.Seen.Restricted = true;
+                r.Gap(f.Name + " 转储读取失败 " + ex.Message);
+            }
         }
     }
 
-    static string Render(Report r)
-    {
-        var sb = new StringBuilder();
-        void Line(string s = "") => sb.AppendLine(s);
-        void Section(string title) { Line(); Line("【" + title + "】"); }
-        void Rows(IEnumerable<string> lines, string empty)
-        {
-            int n = 0;
-            foreach (var l in lines) { Line(l); n++; }
-            if (n == 0) Line(empty);
-        }
-        Line("Windows 故障诊断  2.0     HardwareDiagnosticsTool");
-        Line($"{Time(r.Since)} 至 {Time(r.Until)} · 按记录时间筛选 · 本机时区");
-        Line("结论  " + r.Summary);
-        Line($"重启及停止相关记录 {r.Incidents.Count} 组   采集缺口 {r.Gaps.Count} 项   转储 {r.Dumps.Count} 个");
-        Line("分组为估计值。硬件计数可能是历史累计值，时间接近不能单独证明因果。");
-        Line("未直接测试内存、主板及电源输出，无法排除无日志的死机或断电。");
-        Section("先处理什么");
-        Rows(r.Findings.OrderByDescending(x => x.Level == "优先").Select(f => $"[{f.Level}] {f.Area} · {f.Detail}\n  建议  {f.Action}"), "未发现单独需要处理的证据，请看下方事件与采集覆盖。");
-        if (r.Incidents.Count > 0) Line("最近一组  " + r.Incidents[0].Type + " · " + r.Incidents[0].Direction);
-        Section("未能核实的项目");
-        Rows(r.Gaps, "未记录采集错误，不代表已检测所有硬件。");
-        Section("趋势与日志条数");
-        Rows(r.History, "暂无趋势");
-        Rows(r.Counts.Select(c => $"{c.Key}  {c.Value} 条"), "没有匹配的日志，请核对采集范围。");
-        Section("逐次分析 · 最新在前");
-        if (r.Incidents.Count == 0) Line("未得到可分组记录");
-        int i = 0;
-        foreach (var x in r.Incidents)
-        {
-            Line($"#{++i}  {x.Type} · {x.Direction}");
-            Line("  首条记录 " + Time(x.Logged) + "   估计关机 " + (x.EstimatedShutdown.HasValue ? Time(x.EstimatedShutdown.Value) : "未知"));
-            foreach (var f in x.Facts) Line("  " + f);
-            foreach (var b in x.Before) Line("  之前 " + b);
-            foreach (var s in x.Sources) Line("  来源 " + s);
-        }
-        Section("转储 · 文件修改时间不等同于崩溃时间，栈中模块不一定是根因");
-        if (r.Dumps.Count == 0) Line("未读取到转储");
-        foreach (var d in r.Dumps)
-        {
-            Line($"{Time(d.Written)}  {d.File}  {d.Format}  {Hex(d.Code)}  {string.Join(" ", d.Args.Select(a => Hex(a)))}");
-            foreach (var l in d.Debug) Line("  " + l);
-        }
-        Section("硬件、驱动与健康数据 · 容量字段 Size、Capacity 默认单位为字节");
-        Rows(r.Hardware, "未取得设备信息");
-        Section("采集范围");
-        Rows(r.Coverage, "无采集记录");
-        Section("事件明细");
-        Rows(r.Timeline, "没有可显示的事件");
-        return sb.ToString();
-    }
-    static string Html(string text) => """
-    <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
-    <title>本机诊断报告</title><style>
-    body{background:#edf3f5;color:#122a40;font:15px/1.65 system-ui,sans-serif;margin:0}
-    main{max-width:1060px;background:white;margin:auto;padding:4vw}
-    h1,h2{color:#125666;font-size:1.15rem;border-bottom:1px solid #dfedef;padding:12px 0}
-    h1{font-size:1.45rem}div{white-space:pre-wrap;overflow-wrap:anywhere}
-    .red{color:#a63624;font-weight:bold}.amber{color:#935004;font-weight:bold}
-    </style><main>
-    """ + string.Join("\n", text.Replace("\r", "").Split('\n').Select((l, i) =>
-    {
-        string tag = i == 0 ? "h1" : l.StartsWith("【") ? "h2" : "div";
-        string cls = l.StartsWith("[优先]") ? "red" : l.StartsWith("[复核]") ? "amber" : "";
-        return $"<{tag} class=\"{cls}\">{WebUtility.HtmlEncode(l)}</{tag}>";
-    })) + "</main></html>";
     static string Save(Report r, string? folder)
     {
         var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         var targets = folder == null ? new[] { desktop, docs, Path.GetTempPath() } : new[] { folder };
-        string txt = Render(r), html = Html(txt), json = JsonSerializer.Serialize(r, JsonOptions);
+        var exports = Exports(r);
         foreach (var dir in targets.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct())
         {
             string path = Path.Combine(dir, "HardwareDiag-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]);
@@ -831,13 +782,13 @@ internal static class Program
             try
             {
                 Directory.CreateDirectory(path);
-                foreach (var pair in new[] { ("report.txt", txt), ("report.html", html), ("report.json", json) })
+                foreach (var pair in exports)
                 {
-                    string file = Path.Combine(path, pair.Item1);
+                    string file = Path.Combine(path, pair.Name);
                     using var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                     written.Add(file);
-                    using var writer = new StreamWriter(stream, new UTF8Encoding(pair.Item1.EndsWith(".txt")));
-                    writer.Write(pair.Item2);
+                    using var writer = new StreamWriter(stream, new UTF8Encoding(pair.Name.EndsWith(".txt")));
+                    writer.Write(pair.Content);
                 }
                 return Path.GetFullPath(path);
             }
@@ -851,7 +802,7 @@ internal static class Program
     }
 
     const string Help = """
-    HardwareDiagnosticsTool 2.0
+    HardwareDiagnosticsTool 2.1
       双击运行，或在终端使用以下选项
       --days 1..90           默认 30 天
       --out "D:\Reports"     指定报告父目录，未指定时依次尝试桌面、文档、临时目录
@@ -859,6 +810,7 @@ internal static class Program
       --no-pause             完成后直接退出
       --self-test            仅运行内置模拟测试，不读取本机日志或硬件
       --help                 显示帮助
+    中英文各生成一份网页和纯文本报告。详细记录保存在 report.json。
     结果只写入本地。报告含设备信息、文件路径等数据，对外分享前请脱敏。
     退出码 0 完成，1 执行失败，2 参数或平台错误，3 已出报告但有采集缺口。
     """;
@@ -893,6 +845,7 @@ internal static class Program
             using (var id = WindowsIdentity.GetCurrent())
             {
                 bool admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+                r.Seen.Admin = admin;
                 r.Coverage.Add(admin ? "当前用户已提升权限" : "普通权限运行，个别接口可能受限");
             }
             Console.WriteLine("1/4 读取 Windows 日志…");
@@ -903,12 +856,12 @@ internal static class Program
             try { Dumps(r, cdb); } catch (Exception ex) { r.Gap("转储采集未完成 " + ex.Message); }
             Console.WriteLine("4/4 关联事件并生成报告…");
             Analyze(events, r);
-            Console.WriteLine(r.Summary);
-            foreach (var f in r.Findings.OrderByDescending(x => x.Level == "优先").Take(8)) Console.WriteLine($"[{f.Level}] {f.Area} {f.Detail}");
-            if (r.Incidents.Count > 0) Console.WriteLine("最近一组 " + r.Incidents[0].Type + " " + r.Incidents[0].Direction);
-            Console.WriteLine($"采集缺口 {r.Gaps.Count} 项，详见报告。");
+            var brief = Describe(r, false);
+            Console.WriteLine(brief.Headline);
+            Console.WriteLine(brief.Reason);
+            Console.WriteLine("打开 report-zh.html 查看中文报告，或打开 report-en.html 查看英文报告。");
             try { Console.WriteLine("报告目录 " + Save(r, folder)); }
-            catch { Console.WriteLine(Render(r)); throw; }
+            catch { Console.WriteLine(Plain(brief)); Console.WriteLine(Plain(Describe(r, true))); throw; }
             return r.Gaps.Count > 0 ? 3 : 0;
         }
         catch (ArgumentException ex) { Console.Error.WriteLine(ex.Message + "\n" + Help); return 2; }
@@ -995,8 +948,8 @@ internal static class Program
         Test("dump 32", () => { var b = new byte[60]; Encoding.ASCII.GetBytes("PAGEDUMP").CopyTo(b, 0); b[40] = 80; b[44] = 5; var d = Header("x", now, b); return d.Code == 80 && d.Args[0] == 5; });
         Test("dump truncated", () => Throws(() => Header("x", now, Encoding.ASCII.GetBytes("PAGEDU64"))));
         Test("no MDMP guessing", () => Header("x", now, Encoding.ASCII.GetBytes("MDMPxxxx")).Code == null);
-        Test("HTML escaping", () => !Html("x\n<script>alert(1)</script>").Contains("<script>"));
-        Test("report roundtrip", () => { var r = R(K(code: "292")); using var d = JsonDocument.Parse(JsonSerializer.Serialize(r, JsonOptions)); return d.RootElement.GetProperty("Incidents").GetArrayLength() == 1 && Render(r).Contains("0x124"); });
+        Test("HTML escaping", () => !Html(Describe(R(), true) with { Headline = "<script>alert(1)</script>" }).Contains("<script>"));
+        Test("report roundtrip", () => { var r = R(K(code: "292")); using var d = JsonDocument.Parse(JsonSerializer.Serialize(r, JsonOptions)); return d.RootElement.GetProperty("Incidents").GetArrayLength() == 1 && JsonSerializer.Serialize(r).Contains("0x124"); });
         Test("parameter 2 conflict", () => I(E(KP, 41, 0, ("BugcheckCode", "122"), ("BugcheckParameter2", "0xc000000e")), W("0x7a (0,0xc0000001,0,0)")).Type.Contains("冲突"));
         Test("stale boot does not connect distant events", () => R(E(KG, 12, -7200), K(), W("0x50", 480)).Incidents.Count == 2);
         Test("thermal future log", () => R(E(KP, 86, 0, ("ThermalZoneDeviceInstance", "TZ"), ("ShutdownTime", start.AddHours(2).ToString("o")))).Findings.Count == 0);
@@ -1023,7 +976,7 @@ internal static class Program
         Test("disk unknown health disclosed", () => { var r = R(); InventoryRow("""{"K":"Disk","V":{"Health":"Unknown","Id":"1"}}""", r); return r.Gaps.Count > 0; });
         Test("disk ambiguous", () => { var r = R(); InventoryRow("""{"K":"Disk","V":{"Health":"Healthy","Id":"2","Bus":"NVMe","Number":null}}""", r); return r.Gaps.Count == 1 && r.Findings.Count == 0; });
         Test("invalid SMART spare", () => { var b = new byte[512]; b[3] = 255; return Throws(() => Nvme(b, "D", R())); });
-        Test("prioritize outstanding problems", () => { var r = R(); r.Add("复核", "a", "1", "1"); r.Add("优先", "b", "2", "2"); var t = Render(r); return t.IndexOf("[优先]", StringComparison.Ordinal) < t.IndexOf("[复核]", StringComparison.Ordinal); });
+        Test("prioritize outstanding problems", () => { var r = R(); r.Add(Issue.Device, "复核", "a", "1", "1"); r.Add(Issue.Memory, "优先", "b", "2", "2"); var t = Describe(r, true); return t.Tone == Tone.Urgent && t.Headline.Contains("memory"); });
         Test("ATA distinct devices", () => { var r = R(); foreach (var n in new[] { "IDE-A", "IDE-B" }) InventoryRow(JsonSerializer.Serialize(new { K = "Predict", V = new { InstanceName = n, PredictFailure = true } }), r); return r.Findings.Count == 2; });
         Test("no empty WER diagnostic", () => R(E(WER, 1001, 3, ("param1", "n/a"))).Gaps.Count > 0);
         Test("case insensitive source", () => R(E("DISK", 7)).Findings.Any(x => x.Level == "优先"));
@@ -1050,6 +1003,7 @@ internal static class Program
             Analyze(new[] { K(code: "292"), E(WER, 1001, 4, ("param1", "0x124 (0,0,0,0)"), ("param2", "same")) }, r);
             return r.Incidents.Single().Direction.Contains("分歧");
         });
+        ReportTests(Test);
         Console.WriteLine($"Tests: {passed} passed, {failed} failed");
         return failed == 0 ? 0 : 1;
     }
